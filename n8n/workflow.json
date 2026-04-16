@@ -1,0 +1,162 @@
+{
+  "name": "HR Policy Bot - Discord to Dify",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hr-policy-query",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "hr-policy-query"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DIFY_BASE_URL }}/v1/chat-messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": []
+        },
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"inputs\": {},\n  \"query\": {{ JSON.stringify($json.body.content) }},\n  \"response_mode\": \"blocking\",\n  \"conversation_id\": {{ JSON.stringify($json.body.conversation_id || \"\") }},\n  \"user\": {{ JSON.stringify($json.body.author_id || \"discord-user\") }}\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "dify-request",
+      "name": "Call Dify API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 300],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "dify-api-key",
+          "name": "Dify API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// RESPONSE FORMATTER + ESCALATION DETECTOR\n// ============================================================\n// Input: Dify API response\n// Output: Formatted Discord message with escalation flag\n// ============================================================\n\nconst difyResponse = $input.first().json;\nconst webhookBody = $('Webhook Trigger').first().json.body;\n\nconst rawAnswer = difyResponse.answer || '';\nconst conversationId = difyResponse.conversation_id || '';\n\n// --- Escalation detection ---\n// Dify is instructed to include [ESCALATE] when unsure.\n// We strip the tag and set a flag for the bot to act on.\nconst ESCALATE_TAG = '[ESCALATE]';\nconst needsEscalation = rawAnswer.includes(ESCALATE_TAG);\nconst cleanAnswer = rawAnswer.replace(ESCALATE_TAG, '').trim();\n\n// --- Format the final Discord message ---\nlet formattedMessage = cleanAnswer;\n\nif (needsEscalation) {\n  formattedMessage += '\\n\\n'\n    + '---\\n'\n    + '**:busts_in_silhouette: HR担当者へのエスカレーション / Escalated to HR**\\n'\n    + 'このご質問は人事担当者が対応いたします。通常1〜2営業日以内にご連絡します。\\n'\n    + '*(Your question has been escalated to the HR team. They will follow up within 1–2 business days.)*';\n}\n\nreturn [\n  {\n    json: {\n      answer: formattedMessage,\n      conversation_id: conversationId,\n      escalate: needsEscalation,\n      original_question: webhookBody.content,\n      author_id: webhookBody.author_id,\n      channel_id: webhookBody.channel_id,\n    }\n  }\n];\n"
+      },
+      "id": "format-response",
+      "name": "Format Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "respond-to-webhook",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [960, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.escalate }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "check-escalation",
+      "name": "Needs Escalation?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [960, 500]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_HR_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"text\": \":rotating_light: *HR Escalation from Discord HR Bot*\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": { \"type\": \"plain_text\", \"text\": \":rotating_light: HR Escalation Request\" }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        { \"type\": \"mrkdwn\", \"text\": \"*User ID:*\\n{{ $json.author_id }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Time (JST):*\\n{{ new Date().toLocaleString('ja-JP', {timeZone:'Asia/Tokyo'}) }}\" }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": { \"type\": \"mrkdwn\", \"text\": \"*Question:*\\n{{ $json.original_question.slice(0,500) }}\" }\n    },\n    {\n      \"type\": \"section\",\n      \"text\": { \"type\": \"mrkdwn\", \"text\": \"*Bot Response:*\\n{{ $json.answer.slice(0,500) }}\" }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "slack-hr-notify",
+      "name": "Notify HR via Slack (optional)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1200, 440],
+      "notes": "Optional: post escalation to Slack HR channel. Set SLACK_HR_WEBHOOK_URL env var or disable this node."
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          { "node": "Call Dify API", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Call Dify API": {
+      "main": [
+        [
+          { "node": "Format Response", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Format Response": {
+      "main": [
+        [
+          { "node": "Respond to Webhook", "type": "main", "index": 0 },
+          { "node": "Needs Escalation?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Needs Escalation?": {
+      "main": [
+        [
+          { "node": "Notify HR via Slack (optional)", "type": "main", "index": 0 }
+        ],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": ["hr", "discord", "dify", "rag"],
+  "pinData": {}
+}
